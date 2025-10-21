@@ -1,0 +1,20 @@
+# working_dir: ./
+# excludes: ["/.git/"]
+# env_vars:
+#   TORCH_NCCL_AVOID_RECORD_STREAMS: "1"
+#   VLLM_USE_V1: "1"
+# ./recipe/dapo/runtime_env.yaml
+
+working_dir: "."
+
+excludes:
+  - ".git/"        # 排除 git 历史记录
+  - "ckpts/"       # 排除检查点目录
+  - "*.whl"        # 排除所有 .whl 安装包文件 (这是本次的关键！)
+  - "*.safetensors" # 排除所有 .safetensors 模型文件
+  - "*.bin"        # 排除其他可能的模型文件
+  - "*.pth"        # 排除其他可能的模型文件
+
+env_vars:
+  TORCH_NCCL_AVOID_RECORD_STREAMS: "1"
+  VLLM_USE_V1: "1"
