@@ -264,24 +264,34 @@ class RayDAPOTrainer(RayPPOTrainer):
                             new_batch = new_batch.union(gen_result_chunk)
 
                             with marked_timer("reward", timing_raw, "yellow"):
-                                # compute scores. Support both model and function-based.
-                                # We first compute the scores using reward model. Then, we call reward_fn to combine
-                                # the results from reward model and rule-based results.
-                                if self.use_rm and "rm_scores" not in new_batch.batch.keys():
+                                    # compute scores. Support both model and function-based.
+                                    # We first compute the scores using reward model. Then, we call reward_fn to combine
+                                    # the results from reward model and rule-based results.
+                                print(f"{self.use_rm=}")
+                                if self.use_rm:
                                     # we first compute reward model score
                                     reward_tensor = self.rm_wg.compute_rm_score(new_batch)
                                     new_batch = new_batch.union(reward_tensor)
-
+        
                                 # we combine with rule-based rm
-                                reward_tensor, reward_extra_infos_dict = compute_reward(new_batch, self.reward_fn)
-
+                                reward_extra_infos_dict: dict[str, list]
+                                try:
+                                    breakpoint()
+                                    reward_result = self.reward_fn(new_batch, return_dict=True)
+                                    reward_tensor = reward_result["reward_tensor"]
+                                    reward_extra_infos_dict = reward_result.get("reward_extra_info", {})
+                                except Exception as e:
+                                    print(f"Error in reward_fn: {e}")
+                                    reward_tensor = self.reward_fn(new_batch)
+                                    reward_extra_infos_dict = {}
+        
                                 new_batch.batch["token_level_scores"] = reward_tensor
-
+        
                                 if reward_extra_infos_dict:
                                     new_batch.non_tensor_batch.update(
                                         {k: np.array(v) for k, v in reward_extra_infos_dict.items()}
                                     )
-
+        
                                 # compute rewards. apply_kl_penalty if available
                                 if self.config.algorithm.use_kl_in_reward:
                                     new_batch, kl_metrics = apply_kl_penalty(
@@ -292,156 +302,155 @@ class RayDAPOTrainer(RayPPOTrainer):
                                     )  # TODO: This will be cleared if we use multiple genenration batches
                                 else:
                                     new_batch.batch["token_level_rewards"] = new_batch.batch["token_level_scores"]
+                            if not self.config.algorithm.filter_groups.enable:
+                                batch = new_batch
+                            else:  # NOTE: When prompts after filtering is less than train batch size,
+                                # we skip to the next generation batch
+                                metric_name = self.config.algorithm.filter_groups.metric
+                                if metric_name == "seq_final_reward":
+                                    # Turn to numpy for easier filtering
+                                    new_batch.non_tensor_batch["seq_final_reward"] = (
+                                        new_batch.batch["token_level_rewards"].sum(dim=-1).numpy()
+                                    )
+                                elif metric_name == "seq_reward":
+                                    new_batch.non_tensor_batch["seq_reward"] = (
+                                        new_batch.batch["token_level_scores"].sum(dim=-1).numpy()
+                                    )
 
-                                if not self.config.algorithm.filter_groups.enable:
-                                    batch = new_batch
-                                else:  # NOTE: When prompts after filtering is less than train batch size,
-                                    # we skip to the next generation batch
-                                    metric_name = self.config.algorithm.filter_groups.metric
-                                    if metric_name == "seq_final_reward":
-                                        # Turn to numpy for easier filtering
-                                        new_batch.non_tensor_batch["seq_final_reward"] = (
-                                            new_batch.batch["token_level_rewards"].sum(dim=-1).numpy()
-                                        )
-                                    elif metric_name == "seq_reward":
-                                        new_batch.non_tensor_batch["seq_reward"] = (
-                                            new_batch.batch["token_level_scores"].sum(dim=-1).numpy()
-                                        )
+                                # Collect the sequence reward for each trajectory
+                                prompt_uid2metric_vals = defaultdict(list)
+                                for uid, metric_val in zip(
+                                    new_batch.non_tensor_batch["uid"], new_batch.non_tensor_batch[metric_name], strict=True
+                                ):
+                                    prompt_uid2metric_vals[uid].append(metric_val)
 
-                                    # Collect the sequence reward for each trajectory
-                                    prompt_uid2metric_vals = defaultdict(list)
-                                    for uid, metric_val in zip(
-                                        new_batch.non_tensor_batch["uid"], new_batch.non_tensor_batch[metric_name], strict=True
-                                    ):
-                                        prompt_uid2metric_vals[uid].append(metric_val)
+                                prompt_uid2metric_std = {}
+                                for prompt_uid, metric_vals in prompt_uid2metric_vals.items():
+                                    prompt_uid2metric_std[prompt_uid] = np.std(metric_vals)
 
-                                    prompt_uid2metric_std = {}
-                                    for prompt_uid, metric_vals in prompt_uid2metric_vals.items():
-                                        prompt_uid2metric_std[prompt_uid] = np.std(metric_vals)
+                                kept_prompt_uids = [
+                                    uid
+                                    for uid, std in prompt_uid2metric_std.items()
+                                    if std > 0 or len(prompt_uid2metric_vals[uid]) == 1
+                                ]
+                                num_prompt_in_batch += len(kept_prompt_uids)
 
-                                    kept_prompt_uids = [
-                                        uid
-                                        for uid, std in prompt_uid2metric_std.items()
-                                        if std > 0 or len(prompt_uid2metric_vals[uid]) == 1
-                                    ]
-                                    num_prompt_in_batch += len(kept_prompt_uids)
+                                kept_traj_idxs = []
+                                for idx, traj_from_prompt_uid in enumerate(new_batch.non_tensor_batch["uid"]):
+                                    if traj_from_prompt_uid in kept_prompt_uids:
+                                        kept_traj_idxs.append(idx)
 
-                                    kept_traj_idxs = []
-                                    for idx, traj_from_prompt_uid in enumerate(new_batch.non_tensor_batch["uid"]):
-                                        if traj_from_prompt_uid in kept_prompt_uids:
-                                            kept_traj_idxs.append(idx)
+                                new_batch = new_batch[kept_traj_idxs]
+                                batch = new_batch if batch is None else DataProto.concat([batch, new_batch])
 
-                                    new_batch = new_batch[kept_traj_idxs]
-                                    batch = new_batch if batch is None else DataProto.concat([batch, new_batch])
+                            prompt_bsz = self.config.data.train_batch_size
+                            print(f"{num_prompt_in_batch=} with {prompt_bsz=}")
+                            if num_prompt_in_batch < prompt_bsz:
+                                max_num_gen_batches = self.config.algorithm.filter_groups.max_num_gen_batches
+                                if max_num_gen_batches <= 0 or num_gen_batches < max_num_gen_batches:
+                                    print(f"{num_gen_batches=} with {dp_rank=}. Keep generating...")
+                                    self.gen_steps += 1
+                                    is_last_step = self.global_steps >= self.total_training_steps
 
-                                prompt_bsz = self.config.data.train_batch_size
-                                print(f"{num_prompt_in_batch=} with {prompt_bsz=}")
-                                if num_prompt_in_batch < prompt_bsz:
-                                    max_num_gen_batches = self.config.algorithm.filter_groups.max_num_gen_batches
-                                    if max_num_gen_batches <= 0 or num_gen_batches < max_num_gen_batches:
-                                        print(f"{num_gen_batches=} with {dp_rank=}. Keep generating...")
-                                        self.gen_steps += 1
-                                        is_last_step = self.global_steps >= self.total_training_steps
-
-                                        next_new_batch,next_prompt_chunk = self._get_next_prompt_chunk()
-                                        print(f"this time has batch ...{len(next_prompt_chunk)=}")
-                                        next_prompt_chunk = next_prompt_chunk.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
-                                        new_ref = self.actor_rollout_wg.generate_sequences_rl_lab(
-                                            next_prompt_chunk, rank=tp_group_ids(dp_rank, tp_size), blocking_gen=False
-                                        )
-                                        refs.append(new_ref)
-                                        ref_to_slot[new_ref] = {"dp_rank": dp_rank, "new_batch":next_new_batch,"prompt_chunk": next_prompt_chunk}                                       
-                                        print(f"Continuing to next generation batch...{dp_rank=}")
-                                        continue
-                                    else:
-                                        raise ValueError(
-                                            f"{num_gen_batches=} >= {max_num_gen_batches=}."
-                                            + " Generated too many. Please check if your data are too difficult."
-                                            + " You could also try set max_num_gen_batches=0 to enable endless trials."
-                                        )
+                                    next_new_batch,next_prompt_chunk = self._get_next_prompt_chunk()
+                                    print(f"this time has batch ...{len(next_prompt_chunk)=}")
+                                    next_prompt_chunk = next_prompt_chunk.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
+                                    new_ref = self.actor_rollout_wg.generate_sequences_rl_lab(
+                                        next_prompt_chunk, rank=tp_group_ids(dp_rank, tp_size), blocking_gen=False
+                                    )
+                                    refs.append(new_ref)
+                                    ref_to_slot[new_ref] = {"dp_rank": dp_rank, "new_batch":next_new_batch,"prompt_chunk": next_prompt_chunk}                                       
+                                    print(f"Continuing to next generation batch...{dp_rank=}")
+                                    continue
                                 else:
-                                    traj_bsz = self.config.data.train_batch_size * self.config.actor_rollout_ref.rollout.n
-                                    batch = batch[:traj_bsz]
-                                    while len(refs)>0:
-                                        print("still have refs, we need they finished...")
-                                        ready, _ = ray.wait(refs, num_returns=1)
-                                        ref = ready[0]
-                                        refs.remove(ref)
-                                        slot = ref_to_slot.pop(ref)
-                                        gen_result_chunk = ray.get(ref)
-                                    
-                                    for r in range(wg_size):
-                                        rank = tp_group_ids(r, tp_size)
-                                        self.actor_rollout_wg.last_offload(
-                                            rank=rank
-                                        )
-                                    # self.actor_rollout_wg.enter_trainer_mode_all()  # ALL ranks 执行，内部 barrier
+                                    raise ValueError(
+                                        f"{num_gen_batches=} >= {max_num_gen_batches=}."
+                                        + " Generated too many. Please check if your data are too difficult."
+                                        + " You could also try set max_num_gen_batches=0 to enable endless trials."
+                                    )
+                            else:
+                                traj_bsz = self.config.data.train_batch_size * self.config.actor_rollout_ref.rollout.n
+                                batch = batch[:traj_bsz]
+                                while len(refs)>0:
+                                    print("still have refs, we need they finished...")
+                                    ready, _ = ray.wait(refs, num_returns=1)
+                                    ref = ready[0]
+                                    refs.remove(ref)
+                                    slot = ref_to_slot.pop(ref)
+                                    gen_result_chunk = ray.get(ref)
+                                
+                                for r in range(wg_size):
+                                    rank = tp_group_ids(r, tp_size)
+                                    self.actor_rollout_wg.last_offload(
+                                        rank=rank
+                                    )
+                                # self.actor_rollout_wg.enter_trainer_mode_all()  # ALL ranks 执行，内部 barrier
 
-                                    print("no refs now, all done.")
-                                     # === Updating ===
-                                    batch.batch["response_mask"] = compute_response_mask(batch)
+                                print("no refs now, all done.")
+                                    # === Updating ===
+                                batch.batch["response_mask"] = compute_response_mask(batch)
 
-                                    # Balance the number of valid tokens across DP ranks.
-                                    # NOTE: This usually changes the order of data in the `batch`,
-                                    # which won't affect the advantage calculation (since it's based on uid),
-                                    # but might affect the loss calculation (due to the change of mini-batching).
-                                    # TODO: Decouple the DP balancing and mini-batching.
-                                    if self.config.trainer.balance_batch:
-                                        self._balance_batch(batch, metrics=metrics)
+                                # Balance the number of valid tokens across DP ranks.
+                                # NOTE: This usually changes the order of data in the `batch`,
+                                # which won't affect the advantage calculation (since it's based on uid),
+                                # but might affect the loss calculation (due to the change of mini-batching).
+                                # TODO: Decouple the DP balancing and mini-batching.
+                                if self.config.trainer.balance_batch:
+                                    self._balance_batch(batch, metrics=metrics)
 
-                                    # compute global_valid tokens
-                                    batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
+                                # compute global_valid tokens
+                                batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
 
-                                    # recompute old_log_probs
-                                    with marked_timer("old_log_prob", timing_raw, "blue"):
-                                        old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
-                                        entropys = old_log_prob.batch["entropys"]
-                                        response_masks = batch.batch["response_mask"]
-                                        loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
-                                        entropy_agg = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
-                                        old_log_prob_metrics = {"actor/entropy": entropy_agg.detach().item()}
-                                        metrics.update(old_log_prob_metrics)
-                                        old_log_prob.batch.pop("entropys")
-                                        batch = batch.union(old_log_prob)
+                                # recompute old_log_probs
+                                with marked_timer("old_log_prob", timing_raw, "blue"):
+                                    old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
+                                    entropys = old_log_prob.batch["entropys"]
+                                    response_masks = batch.batch["response_mask"]
+                                    loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
+                                    entropy_agg = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
+                                    old_log_prob_metrics = {"actor/entropy": entropy_agg.detach().item()}
+                                    metrics.update(old_log_prob_metrics)
+                                    old_log_prob.batch.pop("entropys")
+                                    batch = batch.union(old_log_prob)
 
-                                    if self.use_reference_policy:
-                                        # compute reference log_prob
-                                        with marked_timer("ref", timing_raw, "olive"):
-                                            ref_log_prob = self.ref_policy_wg.compute_ref_log_prob(batch)
-                                            batch = batch.union(ref_log_prob)
+                                if self.use_reference_policy:
+                                    # compute reference log_prob
+                                    with marked_timer("ref", timing_raw, "olive"):
+                                        ref_log_prob = self.ref_policy_wg.compute_ref_log_prob(batch)
+                                        batch = batch.union(ref_log_prob)
 
-                                    # compute values
-                                    if self.use_critic:
-                                        with marked_timer("values", timing_raw, "cyan"):
-                                            values = self.critic_wg.compute_values(batch)
-                                            batch = batch.union(values)
+                                # compute values
+                                if self.use_critic:
+                                    with marked_timer("values", timing_raw, "cyan"):
+                                        values = self.critic_wg.compute_values(batch)
+                                        batch = batch.union(values)
 
-                                    with marked_timer("adv", timing_raw, "brown"):
-                                        # compute advantages, executed on the driver process
-                                        norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)
-                                        batch = compute_advantage(
-                                            batch,
-                                            adv_estimator=self.config.algorithm.adv_estimator,
-                                            gamma=self.config.algorithm.gamma,
-                                            lam=self.config.algorithm.lam,
-                                            num_repeat=self.config.actor_rollout_ref.rollout.n,
-                                            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-                                        )
+                                with marked_timer("adv", timing_raw, "brown"):
+                                    # compute advantages, executed on the driver process
+                                    norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)
+                                    batch = compute_advantage(
+                                        batch,
+                                        adv_estimator=self.config.algorithm.adv_estimator,
+                                        gamma=self.config.algorithm.gamma,
+                                        lam=self.config.algorithm.lam,
+                                        num_repeat=self.config.actor_rollout_ref.rollout.n,
+                                        norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                                    )
 
-                                    # update critic
-                                    if self.use_critic:
-                                        with marked_timer("update_critic", timing_raw, "pink"):
-                                            critic_output = self.critic_wg.update_critic(batch)
-                                        critic_output_metrics = reduce_metrics(critic_output.meta_info["metrics"])
-                                        metrics.update(critic_output_metrics)
+                                # update critic
+                                if self.use_critic:
+                                    with marked_timer("update_critic", timing_raw, "pink"):
+                                        critic_output = self.critic_wg.update_critic(batch)
+                                    critic_output_metrics = reduce_metrics(critic_output.meta_info["metrics"])
+                                    metrics.update(critic_output_metrics)
 
-                                    # implement critic warmup
-                                    if self.config.trainer.critic_warmup <= self.global_steps:
-                                        # update actor
-                                        with marked_timer("update_actor", timing_raw, "red"):
-                                            actor_output = self.actor_rollout_wg.update_actor(batch)
-                                        actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
-                                        metrics.update(actor_output_metrics)                    
+                                # implement critic warmup
+                                if self.config.trainer.critic_warmup <= self.global_steps:
+                                    # update actor
+                                    with marked_timer("update_actor", timing_raw, "red"):
+                                        actor_output = self.actor_rollout_wg.update_actor(batch)
+                                    actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
+                                    metrics.update(actor_output_metrics)                    
                 
                 # validate
                 if (

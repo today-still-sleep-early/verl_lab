@@ -171,21 +171,34 @@ def compute_reward(data: DataProto, reward_fn: AbstractRewardManager) -> tuple[t
 
     return reward_tensor, reward_extra_infos_dict
 
+"""
+    if self.use_rm:
+        # we first compute reward model score
+        reward_tensor = self.rm_wg.compute_rm_score(new_batch)
+        new_batch = new_batch.union(reward_tensor)
 
+    reward_extra_infos_dict: dict[str, list]
+        
+    reward_result = self.reward_fn(new_batch, return_dict=True)
+    reward_tensor = reward_result["reward_tensor"]
+    reward_extra_infos_dict = reward_result.get("reward_extra_info", {})
+
+    reward_extra_infos_dict = {}
+"""
 @ray.remote(num_cpus=1)
 def compute_reward_async(data: DataProto, config=None, tokenizer=None, reward_fn=None):
     """
     Load the reward manager and compute the reward for a batch of data.
     This is meant to be run in a separate Ray worker.
     """
-    if reward_fn is None:
-        assert config is not None and tokenizer is not None, (
-            "config and tokenizer must not be None when reward_fn is None"
-        )
+    # if reward_fn is None:
+    #     assert config is not None and tokenizer is not None, (
+    #         "config and tokenizer must not be None when reward_fn is None"
+    #     )
 
-        warnings.warn("using config and tokenizer with compute_reward_async is deprecated", stacklevel=2)
-        reward_fn = load_reward_manager(
-            config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {})
-        )
+    #     warnings.warn("using config and tokenizer with compute_reward_async is deprecated", stacklevel=2)
+    #     reward_fn = load_reward_manager(
+    #         config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {})
+    #     )
 
     return compute_reward(data, reward_fn)
